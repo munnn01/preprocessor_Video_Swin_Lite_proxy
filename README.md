@@ -1,4 +1,4 @@
-# Video Swin Lite preprocessing through standard video codecs
+# Video Swin Lite v3: direct-rate preprocessing with reliable Task BD-rate evaluation
 
 Task-aware video preprocessing with the requested pipeline kept intact:
 
@@ -7,7 +7,8 @@ video -> Video Swin Lite -> H.264/H.265 -> reconstruction
       -> frozen analyzer -> task
 ```
 
-During training, a frozen differentiable proxy runs beside the real codec:
+In the legacy V1-V4 training path, a frozen differentiable proxy runs beside the
+real codec:
 
 ```text
                             +-> frozen codec proxy -- backward gradients --+
@@ -16,8 +17,8 @@ video -> trainable preprocessor -> real H.264/H.265 -> reconstruction ------+
                                                     -> frozen analyzer -> task
 ```
 
-The real FFmpeg codec always determines reconstruction and measured BPP in the
-forward pass. The proxy supplies only the backward Jacobian:
+The real FFmpeg codec determines reconstruction and measured BPP in that path.
+The proxy supplies only the backward Jacobian:
 
 ```python
 reconstruction = proxy_reconstruction + (
@@ -31,19 +32,50 @@ Consequently, task and rate-distortion loss values correspond to the standard
 codec while gradients still reach only the preprocessor. Codec proxy and analyzer
 parameters remain frozen.
 
+V5 adds a faster direct-rate path. Training batches use the frozen proxy for both
+the differentiable reconstruction and BPP, while a deterministic validation subset
+is encoded by real FFmpeg once per epoch. Exact per-QP BPP ratios from that subset
+update the dual multipliers, and proxy-versus-real BPP drift is logged. Final model
+claims must still come from `evaluate_real_codec.py` on the full validation split.
+
+## FiLM deeper-3D proxy
+
+The differentiable proxy is a compact 3-D residual encoder-decoder rather than
+the earlier two-layer Conv3D model:
+
+```text
+RGB clip + per-sample QP
+  -> spatial /2 Conv3D -> FiLM -> residual 3-D blocks ------------ skip ----+
+  -> spatial /4 Conv3D -> FiLM -> residual 3-D blocks ------ skip ----+      |
+  -> spatial /8 Conv3D -> FiLM -> residual 3-D bottleneck           |      |
+  -> softened STE quantization                                      |      |
+  -> up /4 + skip -> FiLM -> residual 3-D blocks <------------------+      |
+  -> up /2 + skip -> FiLM -> residual 3-D blocks <-------------------------+
+  -> RGB residual -> input + delta -> proxy reconstruction
+```
+
+Every FiLM layer applies `gamma(QP) * feature + beta(QP)`, so mixed-QP samples
+can change feature scale as well as bias. The three spatial scales and residual
+blocks give a receptive field larger than a 64x64 H.264 coding-tree region.
+The rate head uses mean magnitude, spatial variance, smooth sparsity and temporal
+change statistics. The proxy remains frozen during preprocessor training, but
+autograd still differentiates its output with respect to the preprocessed clip.
+
 ## Video Swin Lite preprocessor
 
 `VideoSwinLitePreprocessor` is a compact dense video transformer:
 
 ```text
-BTCHW RGB video
+BTCHW RGB video + codec QP
+  -> normalized QP embedding (MLP)
   -> Conv3D spatial patch embedding, patch=(1,4,4), 3 -> 48 channels
   -> depthwise Conv3D positional encoding
   -> four alternating regular/shifted 3-D Swin blocks
+       QP FiLM: (1 + gamma(QP)) * feature + beta(QP)
        window=(4,8,8), heads=4, MLP ratio=4
   -> LayerNorm
   -> ConvTranspose3D spatial reconstruction, 48 -> RGB
-  -> tanh * 0.25
+  -> tanh * 0.25 * sigmoid(QP residual gate)
   -> input + RGB residual
 ```
 
@@ -52,17 +84,350 @@ between neighboring clips and spatial regions while avoiding global space-time
 attention. The RGB head is zero-initialized, so a new model is exactly the identity
 mapping. The earlier factorized ViT and CNN remain available as `--preprocessor vit`
 and `--preprocessor cnn` for ablation; `swin` is the default.
+QP conditioning is enabled by default for new Swin checkpoints. It lets low QPs
+suppress expensive texture without forcing high QPs to use the same residual.
+Evaluation reconstructs the QP-specific preprocessed clip before every real-codec
+operating point. Legacy checkpoints without QP parameters remain loadable.
 
-## Objective
+## V3 objective
 
 ```text
-L = alpha * (L_D + lambda * L_R) + L_Acc
+L = alpha * (L_D_hybrid + lambda * L_R)
+    + w_CE * CE(labels)
+    + w_KD * KD(reconstruction, clean video)
+    + w_F * cosine_feature_loss(layer4)
+    + w_M * masked_total_variation(preprocessed clip)
 ```
 
-- `L_D`: MSE between source video and real codec reconstruction.
+- `L_D_hybrid = eta*MSE(reconstruction, source) + (1-eta)*MSE(processed, source)`.
 - `L_R`: measured elementary-stream BPP from H.264/H.265.
-- `L_Acc`: cross-entropy from the frozen Kinetics-400 analyzer.
-- Defaults: `alpha=10`, `lambda=0.001`, Adam `lr=1e-4`.
+- `KD`: temperature-scaled KL divergence from frozen R3D-18 clean-video logits.
+- Feature matching uses channel-normalized `layer4` activations from the same
+  frozen analyzer. Clean targets are detached; gradients pass through the
+  reconstruction/analyzer/proxy only to Video Swin Lite.
+- The masked term is new in v3 and is described below. It defaults to zero, so an
+  unchanged command line reproduces the v2 objective exactly.
+- Optional `--normalize-rate-by-anchor` divides BPP by the fixed validation anchor
+  at the current QP. It is a relative-rate surrogate, not the BD-rate integral, and
+  needs a smaller separately tuned lambda.
+
+## V5 direct-rate objective
+
+`presets/v5_direct_rate.args` removes FFmpeg from the per-batch training loop and
+puts the per-QP dual multiplier on the proxy's anchor-normalized BPP directly:
+
+```text
+L_train(q) = alpha * MSE(proxy_reconstruction, source)
+             + CE + w_KD*KD + w_F*feature_loss
+             + mu_q * (proxy_bpp / anchor_bpp_q - target_ratio)
+```
+
+The cached `anchor_bpp_q` and the controller measurement both come from real H.264
+on the same stratified `--controller-limit-val` subset. At the end of each epoch:
+
+```text
+mu_q <- clip(mu_q * exp(kappa * (EMA(real_bpp_q / anchor_bpp_q) - target_ratio)))
+```
+
+Initial multipliers use
+`mu_q = alpha * rate_dual_parity_lambda * anchor_bpp_q`, so their raw-BPP gradient
+coefficient exactly matches the old `alpha * lambda * bpp` term. The scheduler uses
+a fixed initial-multiplier monitor loss rather than the changing training loss.
+Resume checkpoints include a versioned controller state and reject changes to QPs,
+codec, target, proxy/real training source, controller hyperparameters, or calibrated
+initial weights. A V4 checkpoint therefore cannot be resumed as V5.
+
+The direct-rate path treats frozen-proxy calibration as a safety condition, not an
+assumption. Validation compares proxy BPP with real-codec BPP at every QP. If an
+infeasible QP exceeds its allowed real-BPP ratio while the proxy understates it by
+more than `--rate-dual-max-proxy-underestimate-percent` (10% by default), multiplier updates
+freeze and the run aborts after `--rate-dual-proxy-guard-patience` consecutive unsafe
+epochs. `last.pt` is saved with the drift diagnostics before aborting. This prevents
+the dual loop from amplifying proxy-specific artifacts while real bitrate rises.
+
+For direct-rate runs, `best.pt` is written only when the checkpoint is feasible and
+is identical to the best feasible Task-BD checkpoint. Raw metric winners remain
+available as diagnostic files such as `best_task_bd_rate.pt`. A run that finishes
+without any feasible checkpoint exits with an error instead of presenting an
+infeasible model as its primary result.
+
+### The masked rate penalty
+
+Every measured run so far *increased* bitrate: the preprocessor learned to be an
+enhancement filter, buying Top-1 with bits. `lambda * bpp` cannot fix that. Over
+QP 30-45 the whole rate term spans roughly 0.010-0.012, so raising lambda scales a
+term with almost no dynamic range, and it reaches the preprocessor only through the
+frozen proxy's rate head.
+
+`--mask-rate-weight` adds a term that has both properties the scalar lacks. It is
+spatially resolved, and it is an exact analytic gradient with no proxy in the path:
+
+```text
+w_M * weighted_mean( m_ij * ( |dx z| + |dy z| + |dt z| ) )
+m = 1 - normalized(|clean layer4 activation|)   inside the analyzer crop
+m = --mask-rate-outside-weight                  outside it
+```
+
+H.264 spends bits on spatial and temporal detail, so an L1 penalty on the gradients
+of the preprocessed clip is a differentiable stand-in for bitrate that a per-pixel
+weight can steer. The weight comes from the frozen analyzer's own activation energy
+on the *clean* clip, so it is a detached constant: regions the analyzer relies on
+are left alone, and quiet regions become cheap to flatten. Each finite difference
+takes the smaller of its two endpoint weights, so detail bordering a protected
+pixel stays protected.
+
+The penalty is divided by the **number of finite differences**, not by the sum of
+the weights. That matters more than it looks. Dividing by weight mass makes the
+loss *value* nearly independent of the mask — which is why the logged `mask_rate`
+never revealed the problem — while multiplying every surviving gradient by
+`1 / mean(w)`. Two consequences, both measured in
+`../claudecode/verify_masked_rd_torch.py`, which runs the real functions and
+measures the gradients with autograd:
+
+- Mass normalization is completely invariant to scaling the mask by a constant.
+  `--mask-rate-outside-weight` could change *where* the penalty applied but never
+  *how hard*, so it was not the intensity lever it was documented as. Measured:
+  halving the whole mask leaves the old loss at ratio 1.000 and moves the new one
+  to 0.500.
+- At one fixed `--mask-rate-weight`, mass normalization pushed **2.7x harder** at
+  `--mask-rate-outside-weight 0` than at `1.0` while its *value* moved by 0.1%
+  (0.33368 to 0.33337). That is why the logged `mask_rate` never revealed it.
+  `v3_masked_rate` and `v3_masked_rate_conservative` were therefore never the same
+  experiment at the same weight, and their old numbers are not comparable to each
+  other. Under the pair count they are: the same sweep moves 0.224 to 0.083.
+
+Because the divisor changed, the logged `mask_rate` is on a new scale. Old sweep
+guidance for `--mask-rate-weight` does not transfer; re-sweep 0.25, 1, 4.
+
+Two options control how aggressive it is:
+
+- `--mask-rate-target output` (default) penalizes detail in the preprocessed clip,
+  so it can push bitrate below the anchor. `residual` penalizes only `z - x`, which
+  stops the preprocessor from *adding* detail but can never remove any.
+- `--mask-rate-outside-weight` covers the border the analyzer never sees. On
+  128x128 input the `r3d_18` preset resizes to 128x171 and center-crops 112x112, so
+  the analyzer only sees rows 8:120 and columns 22:106, that is **57.4% of every
+  frame**. The other 42.6% costs bits that cannot change the prediction. Training
+  prints this box at startup. Flattening it is a real saving under this evaluation
+  protocol, and it is also the part a reader is most likely to call exploiting the
+  evaluation crop, so report it explicitly (see `view_psnr_db` below) or set the
+  flag to `0.0` to leave the border alone. At its default of `1.0` the border is
+  charged at full strength — but **that alone does nothing**, see the next section.
+
+Three further weights shape the penalty *inside* the crop, where no reviewer can
+object to it. All default to `1.0`, which is the previous behaviour exactly:
+
+- `--mask-rate-keyframe-weight` charges frame 0 extra. With
+  `keyint=min-keyint=16` and `scenecut=0`, every 16-frame clip is exactly one
+  I-frame plus 15 P-frames, and the I-frame is the single most expensive picture in
+  the stream. Try 2-4.
+- `--mask-rate-temporal-weight` scales the `|dt z|` term alone, which is what sets
+  P-frame residual cost. Try 2. The divisor is a pair count, so unlike the old
+  normalizer this does not silently cancel.
+- `--mask-rate-chroma-weight` rotates the clip into BT.601 YUV and scales the two
+  chroma planes before differencing. `yuv420p` already subsamples chroma 4:1, so
+  chroma detail is cheap to remove and expensive to keep. Try 2-3.
+
+Choose `w_M` by comparing gradients, not loss values. At MSE 0.002 the mean absolute
+reconstruction error is about 0.045, so `alpha * d(MSE)/dz` is near
+`2 * 10 * 0.045 = 0.9` per pixel; `--mask-rate-weight 1.0` applies comparable
+pressure. Sweep 0.25, 1, 4. The logged `mask_rate` value itself sits near 0.05-0.15
+for real video, between a smooth gradient (0.07) and uniform noise (0.33).
+
+Set `--distortion-reconstruction-weight 1.0` when the masked term is on. `eta < 1`
+adds `MSE(processed, source)`, whose minimum is at `processed == source`; it is an
+identity regularizer, not a smoothing incentive, and it pulls directly against the
+masked penalty.
+
+### The border trade needs both flags
+
+`--mask-rate-outside-weight` was structurally unable to work on its own, and this
+is the single most important correction in this branch.
+
+The distortion term used to be `F.mse_loss(reconstruction, source)` over the whole
+frame. At `--alpha 10` that term pays to preserve all 128x128 pixels, including the
+42.6% the analyzer never receives. Flattening the border raises full-frame MSE by
+**14.8x** at *zero* cost to in-crop MSE. So whatever the rate penalty saved on the
+border, `alpha * MSE` immediately charged back, and the two terms cancelled.
+
+`--distortion-outside-weight` fixes it by reweighting the distortion term:
+
+```text
+masked_mse = sum( w_ij * (r_ij - x_ij)^2 ) / sum( w_ij )
+w = 1                              inside the analyzer crop
+w = --distortion-outside-weight    outside it
+```
+
+- At the default `1.0` the weight is uniform, `analyzer_view_weight` returns
+  `None`, and the code path is literally `F.mse_loss` — bit-identical to before.
+  Training prints a `[warn]` saying `alpha * MSE` is paying for invisible pixels.
+- At `0.0` the border leaves the distortion term entirely and the loss becomes MSE
+  over the crop alone — bit-identical to a direct crop MSE in float32, and equal
+  to 2.8e-17 in float64. Autograd confirms the consequence: border pixels receive
+  exactly zero gradient while the crop still receives its own.
+- The divisor is the weight mass, so the value stays on the same scale as
+  full-frame MSE and **a tuned `--alpha` still applies**. On one clip pair:
+  full-frame 0.0024956, `outside=0.25` 0.0024902, crop-only 0.0024871 — a 0.3%
+  spread. `--distortion-outside-weight` changes *which* pixels the term watches
+  without rescaling it.
+
+Pair it with the rate penalty. `--mask-rate-outside-weight 1.0` (the default) says
+*the border is cheap to flatten*; `--distortion-outside-weight 0.0` says *and you
+will not be billed for flattening it*. `presets/v3_masked_rate_only.args` is
+exactly v1_parity plus those two changes and nothing else.
+
+Report `view_psnr_db`, not `psnr_db`, for any run that uses this. Full-frame PSNR
+is *supposed* to fall — that is the trade being bought — and
+`evaluate_real_codec.py` now prints and bootstraps a crop-restricted PSNR BD-rate
+alongside the full-frame one so the drop is not misread as damage.
+
+### Presets and the experiment ladder
+
+`train.py` accepts `@file` presets, one flag per line, with `#` comments allowed:
+
+```bash
+python -u train.py @presets/v1_parity.args \
+  --data-root /path/to/kinetics/train \
+  --proxy-checkpoint checkpoints/h264_proxy/best.pt \
+  --output-dir checkpoints/v1_parity
+```
+
+| Preset | Objective |
+| --- | --- |
+| `presets/v1_parity.args` | control run: `eta=1`, no KD, no feature loss, no masked term |
+| `presets/v2_distill.args` | v2 defaults: `eta=0.25`, KD 0.5, feature 0.05 |
+| `presets/v3_masked_rate_only.args` | v1_parity **plus exactly two changes**: masked TV, and `--distortion-outside-weight 0` so it can win |
+| `presets/v3_masked_rate.args` | `eta=1`, KD 0.5, feature 0.05, masked TV on the output |
+| `presets/v3_masked_rate_conservative.args` | masked TV on the residual only, inside the crop only |
+| `presets/v5_direct_rate.args` | proxy-only train batches plus real-codec per-QP direct dual calibration |
+
+Run the control first. The v2 defaults already changed the loss, so a v2 or v3
+number cannot be compared against an older run until the control has been measured
+in this repository with the same data limits and epoch count.
+
+Then run `v3_masked_rate_only`, not `v3_masked_rate`. `v3_masked_rate` moves four
+things at once relative to the control (KD 0.5, feature 0.05, Adam to AdamW with
+weight decay 0.01, masked TV), so a win there attributes to nothing. And any
+`v3_masked_rate` / `v3_masked_rate_conservative` numbers from *before* this branch
+should be discarded rather than compared: the old weight-mass normalizer applied
+2.7x more gradient pressure at `--mask-rate-outside-weight 0` than at `1.0`, so
+those two presets were not running the same objective strength.
+
+Recommended sequence:
+
+```bash
+# 1. Control, unchanged.
+python -u train.py @presets/v1_parity.args --data-root ... --proxy-checkpoint ...
+
+# 2. One mechanism, three weights. Nothing else differs from step 1.
+for w in 0.25 1 4; do
+  python -u train.py @presets/v3_masked_rate_only.args \
+    --data-root ... --proxy-checkpoint ... --mask-rate-weight $w \
+    --output-dir checkpoints/masked_only_w$w
+done
+
+# 3. Add the in-crop levers to the winner of step 2, one at a time.
+#    --mask-rate-chroma-weight 3 / --mask-rate-temporal-weight 2 /
+#    --mask-rate-keyframe-weight 3
+```
+
+Before step 2, run the zero-training ceiling check described under
+[Reading the numbers](#reading-the-numbers). If deleting the border outright cannot
+reach the target, training a network to approximate deleting it will not either.
+
+### QP sampling
+
+Leave `--qp-sampling-weights` unset. Uniform sampling is the default and the
+recommendation, for three separate reasons:
+
+1. Training and controller measurements still use four QPs. Tilting their sampling
+   would reduce coverage of an already sparse rate-accuracy curve. Final evaluation
+   uses seven denser operating points and shape-preserving PCHIP interpolation.
+2. Cross-entropy is already largest at QP 45, so the gradient is self-weighted
+   toward high QP. Adding a sampling tilt double-counts that.
+3. The BD-rate integral runs over the shared quality window
+   `[Top1_proposed(QP45), Top1_anchor(QP30)]`. Gains at QP 45 raise the lower bound
+   of that window, and most of its content sits in the QP 30-40 band, so starving
+   QP 30 removes training signal from the region actually being measured.
+
+Training prints the effective sampling distribution at startup.
+
+### Reading the numbers
+
+`--limit-val 400` is a pilot setting, not a measurement. On this dataset a 400-clip
+validation subset reproduces `bpp` to about 0.06 points but inflates Top-1 by about
+0.69 points, which is roughly 2.3 BD points. Use the limited run to rank epochs and
+configurations, then re-measure the winner on the full split before reporting it.
+Training prints a warning when `--limit-val` and `--checkpoint-metric task_bd_rate`
+are combined.
+
+The measured exchange rate on this pipeline is 1 Top-1 point per 3.3 BD points and
+1 bpp point per 0.95 BD points, so accuracy is worth about 3.4 times bitrate. A run
+that trades 1 point of Top-1 for 3% of bitrate is a net loss.
+
+#### Selecting `best.pt` without the winner's curse
+
+Ranking epochs by single-epoch validation BD-rate is a selection bias, not a
+measurement. The epoch that wins is disproportionately the epoch whose validation
+noise happened to help, so `best.pt` reports better than it is. Simulated at this
+noise level over 30 epochs and 4000 trials:
+
+| `--checkpoint-smoothing` | mean optimism in the saved number |
+| --- | --- |
+| 1 (previous behaviour) | **-1.64** BD points |
+| 3 | -0.59 BD points |
+| 5 | -0.19 BD points |
+
+At a best-so-far of -2.73%, a -1.6 point bias is most of the result. Use
+`--checkpoint-smoothing 3` or `5`; the checkpoint is written at the last epoch of
+the best window, and both the smoothed and the raw epoch value are printed and
+stored (`task_bd_rate_selection_percent`, `task_bd_rate_history`).
+
+`--val-qps` closes the other half of the gap. Selection used to happen on the four
+training QPs while the paper reports seven denser operating points, which is a
+silent train/report disagreement. `--val-qps 25 30 35 40 45 50` makes the selection
+grid the reporting grid. Training QPs are always still encoded so the dual
+controller keeps seeing the ratios it steers, and with the flag unset the encode
+list is exactly `--codec-qps`, so an existing anchor cache stays valid. Report-only
+QPs borrow their nearest trained lambda and dual multiplier — those loss values are
+diagnostics that nothing optimizes.
+
+#### The zero-training ceiling check
+
+`tools/oracle_border_flatten.py` bounds the border mechanism before you
+spend a GPU budget. It needs no checkpoint: each variant rewrites the border with a
+fixed transform (flat clip colour, flat per frame, box blur, frozen border, blur +
+freeze), leaves every pixel inside the analyzer crop **bit-identical to the
+source**, and encodes with the real codec at the real QP grid. Any Top-1 change is
+therefore the encoder reallocating bits and the deblocking filter reaching across
+the crop boundary — never information loss.
+
+That invariant is the whole basis for reading the output as a ceiling, so it is
+checked directly rather than argued: `../claudecode/verify_oracle_geometry.py`
+executes the real `border_alpha` on a numpy stand-in (blend weight exactly `0.0` on
+every one of the analyzer's pixels; `--feather 0` rewrites exactly `1 - 0.5742` of
+the frame), and `../claudecode/verify_oracle_variants.py` runs all five transforms
+under torch and confirms each one leaves the crop bit-identical while changing the
+border by mean `|Δ| ≈ 0.21`. One caveat those checks surface: inside the feather ring
+`0 < alpha < 1`, so the source term survives and a "frozen" border is only strictly
+frozen over the fully weighted region (35.2% of the frame at `--feather 4`, against
+42.6% rewritable). The freeze variants therefore bound the motion saving a little
+loosely — in the conservative direction.
+
+```bash
+python tools/oracle_border_flatten.py \
+  --data-root /path/to/kinetics/train --val-ratio 0.2 --seed 42 \
+  --qps 30 35 40 45 --limit 100 --output-dir outputs/oracle_border
+```
+
+`--val-ratio` and `--seed` must match what `train.py` used, or the ceiling is
+measured on different clips than the runs it is meant to bound.
+
+`anchor_bpp - variant_bpp` is the border's marginal bitrate cost, an upper bound on
+what any preprocessor confined to the border can save. The reported task BD-rate is
+how much of that survives at fixed Top-1. If the best variant does not approach
+-10%, the remaining saving has to come from inside the crop, and `--mask-rate-*`
+tuning will not find it.
 
 ## Requirements
 
@@ -103,6 +468,12 @@ python -u train_proxy.py \
   --frame-size 128 \
   --epochs 20 \
   --batch-size 8 \
+  --hidden-channels 48 \
+  --latent-channels 64 \
+  --bottleneck-channels 96 \
+  --blocks-per-stage 2 \
+  --film-channels 64 \
+  --qp-step-divisor 12 \
   --clip-grad 1.0 \
   --scheduler-factor 0.5 \
   --scheduler-patience 3 \
@@ -114,7 +485,52 @@ Every cached training batch is balanced across the four QPs. Batch sizes 8 or
 legacy online path remains available by replacing `--precomputed-root` with
 `--data-root`; it now uses raw pipes and two codec workers by default.
 
-Then train Video Swin Lite through the real codec and frozen proxy:
+The proxy architecture changed, so a shallow-proxy `last.pt` cannot be resumed.
+Start FiLM deeper-3D training at epoch 1 with a new output directory. Existing
+precomputed codec caches remain fully reusable because their real reconstruction
+and BPP targets are architecture-independent.
+
+Then train Video Swin Lite through the real codec and frozen proxy. A preset carries
+the objective; the command line carries only the environment:
+
+```bash
+python -u train.py @presets/v3_masked_rate.args \
+  --data-root /path/to/kinetics/train \
+  --proxy-checkpoint checkpoints/h264_proxy/best.pt \
+  --codec-fps 30 \
+  --codec-preset medium \
+  --frames 16 \
+  --frame-stride 2 \
+  --frame-size 128 \
+  --epochs 30 \
+  --batch-size 1 \
+  --accumulation-steps 4 \
+  --workers 4 \
+  --output-dir checkpoints/preprocessor
+```
+
+For the guarded V5 diagnostic experiment, start a fresh output directory and replace
+the preset. Do not treat this path as a result-producing run until the frozen proxy is
+recalibrated on preprocessor outputs and passes the drift guard. Training batches avoid
+FFmpeg; the 400-clip real-codec controller pass still runs at every epoch:
+
+```bash
+python -u train.py @presets/v5_direct_rate.args \
+  --data-root /path/to/kinetics/train \
+  --proxy-checkpoint checkpoints/h264_proxy/best.pt \
+  --codec-fps 30 \
+  --codec-preset medium \
+  --frames 16 \
+  --frame-stride 2 \
+  --frame-size 128 \
+  --epochs 30 \
+  --batch-size 2 \
+  --accumulation-steps 4 \
+  --workers 4 \
+  --output-dir checkpoints/v5_direct_rate_098
+```
+
+The same run written out in full, without a preset:
 
 ```bash
 python -u train.py \
@@ -127,19 +543,103 @@ python -u train.py \
   --swin-heads 4 \
   --swin-window-temporal 4 \
   --swin-window-spatial 8 \
+  --swin-qp-conditioning \
+  --swin-qp-embed-dim 64 \
+  --max-residual 0.25 \
   --codec h264 \
   --codec-qps 30 35 40 45 \
+  --distortion-reconstruction-weight 1.0 \
+  --ce-weight 1.0 \
+  --kd-weight 0.5 \
+  --kd-temperature 2.0 \
+  --feature-weight 0.05 \
+  --feature-layer layer4 \
+  --mask-rate-weight 1.0 \
+  --mask-rate-target output \
+  --mask-rate-layer layer4 \
+  --optimizer adamw \
+  --weight-decay 0.01 \
+  --alpha 10 \
+  --rate-lambda 0.05 \
   --frames 16 \
   --frame-stride 2 \
   --frame-size 128 \
   --epochs 30 \
   --batch-size 1 \
   --accumulation-steps 4 \
+  --checkpoint-metric task_bd_rate \
   --output-dir checkpoints/preprocessor
 ```
 
 If `val/` is absent, training creates a deterministic stratified validation subset
-using indices in memory. Classes containing only one video remain in training.
+using indices in memory. `--limit-train` and `--limit-val` now use a deterministic
+approximately class-balanced subset instead of slicing the globally shuffled list.
+Classes containing only one video remain in training.
+
+The anchor H.264 curve is measured once and cached as `anchor_validation.json`.
+Every epoch evaluates every validation clip at all four QPs and reports Top-1
+BD-rate. Checkpoints are written independently as `best_loss.pt`, `best_ce.pt`,
+`best_top1.pt`, and `best_task_bd_rate.pt`; `best.pt` follows
+`--checkpoint-metric` and defaults to Task BD-rate. Resume restores optimizer,
+scheduler and AMP scaler state.
+
+## Real-codec evaluation
+
+Final evaluation never uses the proxy. It compares the anchor and preprocessed
+clips through the real FFmpeg codec and frozen analyzer. If `val/` is absent,
+`evaluate_real_codec.py` automatically recreates the checkpoint's stratified
+validation split in memory from its saved `val_ratio` and `seed`; no validation
+folder, symlinks or precomputed codec cache are required.
+
+```bash
+python -u evaluate_real_codec.py \
+  --checkpoint checkpoints/preprocessor/best.pt \
+  --data-root /path/to/kinetics/train \
+  --codecs h264 \
+  --qps 30 32 35 37 40 42 45 \
+  --bootstrap-samples 2000 \
+  --device cuda \
+  --output-dir outputs/real_codec
+```
+
+The output includes `metrics.csv`, `metrics.json`, `clean_metrics.json`,
+`per_video_metrics.csv`, `evaluation_config.json`, `bd_rate.json`, a focused
+`<codec>_top1_bd_rate.png`, and the three-panel
+`<codec>_top1_bpp_bd_rate.png`. Task and PSNR BD-rate use shape-preserving PCHIP
+interpolation over the common quality range. `bd_rate.json` records the effective
+point count, overlap interval, and a paired video-level bootstrap confidence
+interval. Negative BD-rate means bitrate saving at equal quality. Task BD-rate is
+reported as undefined when discrete Top-1 curves have too few distinct points or
+no overlapping accuracy range.
+
+Three crop-restricted quantities are reported alongside the full-frame ones:
+`view_mse` and `view_psnr_db` per operating point, and a
+`view_psnr_bd_rate_percent` with its own bootstrap. They measure fidelity inside
+the analyzer's own crop, which is printed and stored as `analyzer_view_box`. A
+task-aware preprocessor is *supposed* to flatten the 42.6% of every frame the
+network never receives, so full-frame PSNR falling while `view_psnr_db` holds is
+the trade working, not damage. Reporting only full-frame PSNR would misattribute
+it. `--distortion-outside-weight` is the flag that permits the trade.
+
+The paired bootstrap resamples complete videos, so anchor and preprocessed results
+at every QP remain coupled within each draw. Set `--bootstrap-samples 0` for a quick
+diagnostic run only. The evaluator writes every per-video measurement before
+aggregation, preserving the inputs needed for independent audit or re-bootstrap
+without rerunning FFmpeg. `evaluation_config.json` explicitly records that each
+sample is a separate elementary stream, BPP includes stream headers, keyint equals
+clip length, and scene-cut is disabled.
+
+The evaluation update follows the piecewise-cubic and denser-sampling guidance in
+the [Bjontegaard Delta tutorial](https://arxiv.org/abs/2401.04039),
+[The Bjontegaard Bible](https://arxiv.org/abs/2304.12852), and
+[Rethinking Bjontegaard Delta](https://arxiv.org/abs/2410.12220). Top-1 remains a
+finite-sample, stepwise task metric, so use its confidence interval and raw RD curve
+rather than the point estimate alone.
+
+Omit `--limit` for the final result. `--limit 200` is useful for a faster pilot,
+but produces noisier Top-1 and task BD-rate estimates. The limit applies only to
+evaluation videos after the deterministic split and is independent of the proxy
+precompute limits.
 
 ## Kaggle and model summary
 
@@ -162,6 +662,36 @@ python model_summary.py \
 - `precompute_codec.py`: deterministic train/val uint8 codec cache and pipe verification.
 - `train_proxy.py`: distill the proxy from real codec outputs and measured BPP.
 - `train.py`: train only the preprocessor with rate-distortion-task loss.
+- `presets/*.args`: the objective of each rung of the experiment ladder.
+- `preprocessing/evaluation.py`: reproducible held-out split and BD-rate helpers.
 - `model_summary.py`: torchinfo summaries for preprocessor and proxy.
-- `evaluate_real_codec.py`: anchor/preprocessed rate-accuracy evaluation.
-- `visualize_pipeline.py`: qualitative pipeline output.
+- `evaluate_real_codec.py`: real-codec metrics, Top-1/BPP plots and BD-rate.
+- `visualize_pipeline.py`: qualitative output from the same held-out split.
+- `tools/oracle_border_flatten.py`: zero-training ceiling for the analyzer-border
+  mechanism, through the real codec. Run it before a masked-rate GPU budget. It is
+  inside the repository, unlike the verifiers below, because it needs ffmpeg and a
+  GPU and therefore has to ship to wherever training runs.
+
+Four verification scripts live outside the repository, in `../claudecode`, because
+they analyse it rather than being part of it:
+
+- `verify_masked_rd_torch.py`: imports `train.py` and exercises the real
+  `masked_mse`, `masked_total_variation`, `build_rate_weight`, `weighted_yuv` and
+  `compression_loss` on CPU, measuring the gradient claims with autograd against a
+  copy of the old normalizer. This is the one to trust for the numbers quoted
+  above. No ffmpeg or GPU needed.
+- `verify_masked_rd.py`: the same arithmetic re-derived in numpy, plus the
+  checkpoint-smoothing bias simulation. Runs with no torch at all, which makes it
+  an independent check on the torch version rather than a substitute for it.
+- `verify_oracle_geometry.py`: executes the oracle's blend-weight function through
+  a numpy stand-in and checks that the analyzer crop receives weight exactly zero,
+  which is the assumption the whole measurement rests on.
+- `verify_oracle_variants.py`: runs the oracle's five border transforms under torch
+  and checks the same assumption end to end — crop bit-identical, border actually
+  changed, output in `[0,1]`, and each variant static or moving in time as its name
+  claims. No ffmpeg needed, so the invariant can be checked here and the encode run
+  on the training machine.
+
+Tests: `python -m pytest tests/ -q`. On Windows, if the user temp directory is not
+writable, add `--basetemp=<a writable path>`; four tests in `tests/test_model.py`
+need `tmp_path`.

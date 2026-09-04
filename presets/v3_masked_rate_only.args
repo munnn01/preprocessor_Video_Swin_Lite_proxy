@@ -1,0 +1,77 @@
+# v1_parity plus exactly two changes: the masked rate penalty, and permission to
+# spend the border it frees. Nothing else moves.
+#
+# Why this preset exists: v3_masked_rate.args also turns on KD (0.5) and the
+# feature loss (0.05) and switches Adam -> AdamW with weight decay 0.01. If it
+# beats v1_parity, four changes are confounded and none of them is attributed.
+# This file changes one mechanism so the result is readable.
+#
+# The pairing is not optional. On 128x128 input the r3d_18 preset resizes to
+# 128x171 and center-crops 112x112, so the analyzer sees rows 8:120 and columns
+# 22:106 -- 57.4% of every frame. Flattening the other 42.6% raises full-frame
+# MSE by about 15x while leaving in-crop MSE untouched (measured, not estimated:
+# see the border-flatten oracle in the README). With --distortion-outside-weight
+# at its default of 1.0, alpha=10 charges that 15x against the very bits the
+# masked penalty is trying to release, and the two terms cancel. Setting it to 0
+# removes the border from the distortion term only; the analyzer's own loss,
+# accuracy, and the reported PSNR are all unaffected by the flag.
+#
+# Read the result on view_psnr_db from evaluate_real_codec.py, not psnr_db.
+# Full-frame PSNR is supposed to fall here -- that is the trade being bought.
+#
+# Environment flags stay on the command line:
+#   --data-root --proxy-checkpoint --output-dir --frames --frame-stride --frame-size
+#   --epochs --batch-size --accumulation-steps --workers --limit-train --limit-val
+#
+# python -u train.py @presets/v3_masked_rate_only.args --data-root ... \
+#     --proxy-checkpoint ...
+
+--preprocessor swin
+--swin-qp-conditioning
+--swin-qp-embed-dim 64
+--max-residual 0.25
+
+--codec h264
+--codec-qps 30 35 40 45
+
+--alpha 10
+--rate-lambda 0.05
+--distortion-reconstruction-weight 1.0
+
+# Identical to v1_parity: no distillation, no feature matching, plain Adam.
+--ce-weight 1.0
+--kd-weight 0
+--feature-weight 0
+--optimizer adam
+--weight-decay 0.0
+
+# Change 1 of 2. Weight 1.0 is the gradient-matched starting point: at MSE 0.002
+# the mean absolute error is about 0.045, so alpha*d(MSE)/dz is near 0.9 per
+# pixel and a masked-TV weight of 1.0 applies comparable pressure. Sweep 0.25,
+# 1, 4 -- and note the divisor changed to a pair count in this branch, so the
+# logged mask_rate is no longer comparable to values from older runs.
+--mask-rate-weight 1.0
+--mask-rate-target output
+--mask-rate-layer layer4
+--mask-rate-gamma 1.0
+
+# Full strength on the border, which is the region the analyzer cannot see. This
+# is also the default; it is written out because it is half of the mechanism.
+--mask-rate-outside-weight 1.0
+
+# Secondary in-crop levers left neutral so this run stays a one-mechanism test.
+--mask-rate-keyframe-weight 1.0
+--mask-rate-chroma-weight 1.0
+--mask-rate-temporal-weight 1.0
+
+# Change 2 of 2. Without this the penalty above has nothing to win.
+--distortion-outside-weight 0.0
+
+--lr 0.0001
+--clip-grad 1.0
+--checkpoint-metric task_bd_rate
+
+# Rank best.pt on a three-epoch mean. Single-epoch argmin over a noisy BD-rate is
+# a winner's curse worth about -1.6 BD points of pure optimism at this noise
+# level; a window of three cuts it to -0.6 (simulated, tests/ and the verifier).
+--checkpoint-smoothing 3

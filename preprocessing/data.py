@@ -21,16 +21,6 @@ def normalize_label(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
 
 
-def resolve_split(root: str | Path, split: str | None) -> Path:
-    root_path = Path(root).expanduser()
-    candidate = root_path / split if split else root_path
-    if split and candidate.is_dir():
-        return candidate
-    if root_path.is_dir():
-        return root_path
-    raise FileNotFoundError(f"video directory does not exist: {candidate}")
-
-
 def stratified_split_indices(
     samples: Sequence[tuple[Path, int]], val_ratio: float, seed: int
 ) -> tuple[list[int], list[int]]:
@@ -60,6 +50,49 @@ def stratified_split_indices(
     generator.shuffle(train_indices)
     generator.shuffle(val_indices)
     return train_indices, val_indices
+
+
+def stratified_limit_indices(
+    samples: Sequence[tuple[Path, int]],
+    indices: Sequence[int],
+    limit: int | None,
+    seed: int,
+) -> list[int]:
+    """Apply a deterministic, approximately class-balanced subset limit.
+
+    A plain ``indices[:limit]`` can omit rare classes even after a stratified
+    split. Round-robin selection gives every represented class one sample
+    before taking a second sample from any class.
+    """
+
+    selected_pool = list(indices)
+    if limit is None or limit >= len(selected_pool):
+        return selected_pool
+    if limit < 1:
+        raise ValueError("dataset limits must be positive")
+
+    by_label: dict[int, list[int]] = defaultdict(list)
+    for index in selected_pool:
+        by_label[int(samples[index][1])].append(index)
+    generator = random.Random(seed)
+    for label_indices in by_label.values():
+        generator.shuffle(label_indices)
+
+    labels = sorted(by_label)
+    generator.shuffle(labels)
+    balanced: list[int] = []
+    while len(balanced) < limit:
+        added = False
+        for label in labels:
+            if by_label[label]:
+                balanced.append(by_label[label].pop())
+                added = True
+                if len(balanced) == limit:
+                    break
+        if not added:
+            break
+    generator.shuffle(balanced)
+    return balanced
 
 
 class VideoFolderDataset(Dataset[tuple[torch.Tensor, int]]):

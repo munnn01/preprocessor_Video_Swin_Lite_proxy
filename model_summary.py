@@ -11,6 +11,18 @@ from torchinfo import summary
 from preprocessing import StandardCodecProxy, build_preprocessor
 
 
+class PreprocessorAtFixedQP(nn.Module):
+    """Bind QP so torchinfo exercises the conditioned preprocessor path."""
+
+    def __init__(self, preprocessor: nn.Module, qp: int) -> None:
+        super().__init__()
+        self.preprocessor = preprocessor
+        self.qp = qp
+
+    def forward(self, clip: torch.Tensor) -> torch.Tensor:
+        return self.preprocessor(clip, self.qp)
+
+
 class ProxyAtFixedQP(nn.Module):
     """Bind QP so torchinfo sees a conventional one-input module."""
 
@@ -48,11 +60,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--swin-heads", type=int, default=4)
     parser.add_argument("--swin-window-temporal", type=int, default=4)
     parser.add_argument("--swin-window-spatial", type=int, default=8)
+    parser.add_argument(
+        "--swin-qp-conditioning",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument("--swin-qp-embed-dim", type=int, default=64)
     parser.add_argument("--max-residual", type=float, default=0.25)
 
     parser.add_argument("--proxy-checkpoint")
     parser.add_argument("--proxy-hidden-channels", type=int, default=48)
     parser.add_argument("--proxy-latent-channels", type=int, default=64)
+    parser.add_argument("--proxy-bottleneck-channels", type=int, default=96)
+    parser.add_argument("--proxy-blocks-per-stage", type=int, default=2)
+    parser.add_argument("--proxy-film-channels", type=int, default=64)
+    parser.add_argument("--proxy-qp-step-divisor", type=float, default=12.0)
     parser.add_argument("--proxy-max-delta", type=float, default=0.5)
     parser.add_argument("--qp", type=int, default=35)
     return parser.parse_args()
@@ -95,9 +117,16 @@ def main() -> None:
                 args.swin_window_spatial,
                 args.swin_window_spatial,
             ),
+            swin_qp_conditioning=args.swin_qp_conditioning,
+            swin_qp_embed_dim=args.swin_qp_embed_dim,
             max_residual=args.max_residual,
         )
-        show("PREPROCESSOR", preprocessor, args, device)
+        show(
+            "PREPROCESSOR",
+            PreprocessorAtFixedQP(preprocessor, args.qp),
+            args,
+            device,
+        )
 
     if args.model in {"proxy", "all"}:
         if args.proxy_checkpoint:
@@ -106,6 +135,10 @@ def main() -> None:
             proxy = StandardCodecProxy(
                 hidden_channels=args.proxy_hidden_channels,
                 latent_channels=args.proxy_latent_channels,
+                bottleneck_channels=args.proxy_bottleneck_channels,
+                blocks_per_stage=args.proxy_blocks_per_stage,
+                film_channels=args.proxy_film_channels,
+                qp_step_divisor=args.proxy_qp_step_divisor,
                 max_delta=args.proxy_max_delta,
             )
         show("CODEC PROXY", ProxyAtFixedQP(proxy, args.qp), args, device)

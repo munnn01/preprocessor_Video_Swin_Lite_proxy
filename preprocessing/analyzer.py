@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 from torch import nn
 
@@ -51,3 +53,45 @@ class FrozenVideoAnalyzer(nn.Module):
         if clip.ndim != 5 or clip.shape[2] != 3:
             raise ValueError(f"expected [B,T,3,H,W], got {tuple(clip.shape)}")
         return self.network(self.transform(clip))
+
+    def forward_with_features(
+        self, clip: torch.Tensor, layers: Sequence[str]
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Return logits and named intermediate activations in one analyzer pass.
+
+        Hooks are installed only for this call and removed in ``finally`` so a
+        failed batch cannot leak hooks into later epochs. Frozen analyzer
+        parameters remain fixed, while reconstruction gradients can still pass
+        through the captured activations to the preprocessor input.
+        """
+
+        if clip.ndim != 5 or clip.shape[2] != 3:
+            raise ValueError(f"expected [B,T,3,H,W], got {tuple(clip.shape)}")
+        requested = tuple(dict.fromkeys(layers))
+        if not requested:
+            return self.forward(clip), {}
+        modules = dict(self.network.named_modules())
+        missing = [name for name in requested if name not in modules]
+        if missing:
+            available = [name for name in modules if name]
+            raise ValueError(
+                f"analyzer {self.name!r} has no feature layers {missing}; "
+                f"available examples: {available[:12]}"
+            )
+
+        features: dict[str, torch.Tensor] = {}
+        handles = []
+        for name in requested:
+            handles.append(
+                modules[name].register_forward_hook(
+                    lambda _module, _inputs, output, key=name: features.__setitem__(
+                        key, output
+                    )
+                )
+            )
+        try:
+            logits = self.network(self.transform(clip))
+        finally:
+            for handle in handles:
+                handle.remove()
+        return logits, features
